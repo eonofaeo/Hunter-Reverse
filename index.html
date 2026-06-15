@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Cosmic Neon Runner</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #050510; font-family: 'Courier New', Courier, monospace; }
+        canvas { display: block; }
+        
+        /* UI Overlay */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; display: flex; flex-direction: column; justify-content: space-between;
+        }
+        #hud { padding: 20px; color: #0ff; text-shadow: 0 0 10px #0ff; font-size: 24px; font-weight: bold; }
+        #start-screen, #game-over-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(5, 5, 16, 0.85); display: flex; flex-direction: column;
+            align-items: center; justify-content: center; pointer-events: auto; z-index: 10;
+        }
+        h1 { color: #f0f; text-shadow: 0 0 20px #f0f; font-size: 4rem; margin: 0 0 20px 0; text-align: center;}
+        p { color: #fff; font-size: 1.2rem; max-width: 600px; text-align: center; line-height: 1.6; }
+        button {
+            margin-top: 30px; padding: 15px 40px; font-size: 1.5rem;
+            background: transparent; border: 2px solid #0ff; color: #0ff;
+            cursor: pointer; text-transform: uppercase; letter-spacing: 2px;
+            box-shadow: 0 0 15px #0ff; transition: all 0.3s;
+        }
+        button:hover { background: #0ff; color: #000; }
+        .hidden { display: none !important; }
+        
+        /* Mobile Controls Hint */
+        #mobile-hint { 
+            position: absolute; bottom: 20px; width: 100%; text-align: center; 
+            color: rgba(255,255,255,0.5); font-size: 14px; pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- UI Layers -->
+    <div id="ui-layer">
+        <div id="hud">SCORE: <span id="score-val">0</span></div>
+        <div id="mobile-hint">Desktop: Arrow Keys / Space | Mobile: Tap Sides to Move, Swipe Up to Jump</div>
+    </div>
+
+    <div id="start-screen">
+        <h1>COSMIC RUNNER</h1>
+        <p>Navigate the procedurally generated neon cosmos.<br>Avoid asteroids. Collect energy orbs.<br>Survive the infinite void.</p>
+        <button id="start-btn">Initialize Run</button>
+    </div>
+
+    <div id="game-over-screen" class="hidden">
+        <h1>SYSTEM FAILURE</h1>
+        <p>Final Score: <span id="final-score">0</span></p>
+        <button id="restart-btn">Reboot System</button>
+    </div>
+
+    <!-- Three.js from CDN -->
+    <script type="module">
+        import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+
+        // --- CONFIGURATION ---
+        const CONFIG = {
+            laneWidth: 3,
+            speed: 20,
+            jumpForce: 12,
+            gravity: 30,
+            colors: {
+                bg: 0x050510,
+                player: 0x00ffff,
+                obstacle: 0xff00ff,
+                collectible: 0xffff00,
+                grid: 0x220033
+            }
+        };
+
+        // --- GAME STATE ---
+        let state = {
+            isPlaying: false,
+            score: 0,
+            speedMultiplier: 1,
+            distance: 0
+        };
+
+        // --- SCENE SETUP ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(CONFIG.colors.bg);
+        scene.fog = new THREE.FogExp2(CONFIG.colors.bg, 0.02);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 200);
+        camera.position.set(0, 5, 8);
+        camera.lookAt(0, 0, -5);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        // Lighting
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+        dirLight.position.set(5, 10, 5);
+        scene.add(dirLight);
+
+        // --- PLAYER ---
+        const playerGeo = new THREE.BoxGeometry(1, 1, 1);
+        const playerMat = new THREE.MeshStandardMaterial({ 
+            color: CONFIG.colors.player, 
+            emissive: CONFIG.colors.player, 
+            emissiveIntensity: 0.8,
+            roughness: 0.2
+        });
+        const player = new THREE.Mesh(playerGeo, playerMat);
+        scene.add(player);
+
+        // Player Physics State
+        let playerVelY = 0;
+        let currentLane = 0; // -1, 0, 1
+        let targetX = 0;
+        let isGrounded = true;
+
+        // --- PROCEDURAL GENERATION SYSTEM ---
+        const obstacles = [];
+        const collectibles = [];
+        const particles = [];
+        let nextSpawnZ = -20;
+
+        // Starfield
+        const starGeo = new THREE.BufferGeometry();
+        const starCount = 2000;
+        const starPos = new Float32Array(starCount * 3);
+        for(let i=0; i<starCount*3; i++) starPos[i] = (Math.random() - 0.5) * 200;
+        starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+        const starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 0.2, transparent: true, opacity: 0.8 });
+        const stars = new THREE.Points(starGeo, starMat);
+        scene.add(stars);
+
+        // Grid Floor (Cosmic Track)
+        const gridHelper = new THREE.GridHelper(100, 40, CONFIG.colors.player, CONFIG.colors.grid);
+        gridHelper.position.y = -0.5;
+        scene.add(gridHelper);
+
+        // --- SPAWNING LOGIC ---
+        function spawnChunk() {
+            while (nextSpawnZ > player.position.z - 100) {
+                const r = Math.random();
+                const lane = Math.floor(Math.random() * 3) - 1; // -1, 0, 1
+                const xPos = lane * CONFIG.laneWidth;
+
+                if (r < 0.6) {
+                    // Obstacle
+                    const geo = new THREE.OctahedronGeometry(0.8);
+                    const mat = new THREE.MeshStandardMaterial({ 
+                        color: CONFIG.colors.obstacle, 
+                        emissive: CONFIG.colors.obstacle, 
+                        emissiveIntensity: 0.6 
+                    });
+                    const mesh = new THREE.Mesh(geo, mat);
+                    mesh.position.set(xPos, 0, nextSpawnZ);
+                    scene.add(mesh);
+                    obstacles.push(mesh);
+                } else if (r < 0.9) {
+                    // Collectible
+                    const geo = new THREE.IcosahedronGeometry(0.4);
+                    const mat = new THREE.MeshStandardMaterial({ 
+                        color: CONFIG.colors.collectible, 
+                        emissive: CONFIG.colors.collectible, 
+                        emissiveIntensity: 1 
+                    });
+                    const mesh = new THREE.Mesh(geo, mat);
+                    mesh.position.set(xPos, 0.5, nextSpawnZ);
+                    scene.add(mesh);
+                    collectibles.push(mesh);
+                }
+                
+                nextSpawnZ -= 15; // Spacing between objects
+            }
+        }
+
+        // --- INPUT HANDLING ---
+        function moveLeft() { if (currentLane > -1) currentLane--; }
+        function moveRight() { if (currentLane < 1) currentLane++; }
+        function jump() { if (isGrounded) { playerVelY = CONFIG.jumpForce; isGrounded = false; } }
+
+        window.addEventListener('keydown', (e) => {
+            if (!state.isPlaying) return;
+            if (e.key === 'ArrowLeft' || e.key === 'a') moveLeft();
+            if (e.key === 'ArrowRight' || e.key === 'd') moveRight();
+            if (e.key === 'ArrowUp' || e.key === 'w' || e.key === ' ') jump();
+        });
+
+        // Mobile Touch Controls
+        let touchStartX = 0;
+        let touchStartY = 0;
+        window.addEventListener('touchstart', (e) => {
+            touchStartX = e.touches[0].clientX;
+            touchStartY = e.touches[0].clientY;
+        }, { passive: false });
+
+        window.addEventListener('touchend', (e) => {
+            if (!state.isPlaying) return;
+            const dx = e.changedTouches[0].clientX - touchStartX;
+            const dy = e.changedTouches[0].clientY - touchStartY;
+            
+            if (Math.abs(dx) > Math.abs(dy)) {
+                // Horizontal swipe
+                if (Math.abs(dx) > 30) dx > 0 ? moveRight() : moveLeft();
+            } else {
+                // Vertical swipe or tap
+                if (dy < -30) jump();
+                else if (Math.abs(dx) < 10 && Math.abs(dy) < 10) {
+                    // Simple tap: left side = left, right side = right
+                    const halfW = window.innerWidth / 2;
+                    if (touchStartX < halfW) moveLeft(); else moveRight();
+                }
+            }
+        }, { passive: false });
+
+        // --- GAME LOOP ---
+        const clock = new THREE.Clock();
+        const playerBox = new THREE.Box3();
+        const objBox = new THREE.Box3();
+
+        function update(dt) {
+            if (!state.isPlaying) return;
+
+            // Forward Movement
+            const currentSpeed = CONFIG.speed * state.speedMultiplier;
+            player.position.z -= currentSpeed * dt;
+            state.distance += currentSpeed * dt;
+            state.score = Math.floor(state.distance);
+
+            // Lane Interpolation (Smooth movement)
+            targetX = currentLane * CONFIG.laneWidth;
+            player.position.x += (targetX - player.position.x) * 10 * dt;
+            
+            // Tilt effect
+            player.rotation.z = -(player.position.x - targetX) * 0.3;
+            player.rotation.x -= 5 * dt; // Rolling forward
+
+            // Gravity & Jumping
+            playerVelY -= CONFIG.gravity * dt;
+            player.position.y += playerVelY * dt;
+            if (player.position.y <= 0) {
+                player.position.y = 0;
+                playerVelY = 0;
+                isGrounded = true;
+            }
+
+            // Camera Follow
+            camera.position.z = player.position.z + 8;
+            camera.position.x += (player.position.x * 0.3 - camera.position.x) * 5 * dt;
+
+            // Move Stars with player for infinite feel
+            stars.position.z = player.position.z;
+            gridHelper.position.z = player.position.z;
+
+            // Spawn & Cleanup
+            spawnChunk();
+            
+            // Collision Detection
+            playerBox.setFromObject(player);
+            // Shrink player box slightly for forgiving gameplay
+            playerBox.expandByScalar(-0.2); 
+
+            // Check Obstacles
+            for (let i = obstacles.length - 1; i >= 0; i--) {
+                const obs = obstacles[i];
+                obs.rotation.x += dt; obs.rotation.y += dt;
+                
+                if (obs.position.z > player.position.z + 5) {
+                    scene.remove(obs); obstacles.splice(i, 1); continue;
+                }
+
+                objBox.setFromObject(obs);
+                if (playerBox.intersectsBox(objBox)) gameOver();
+            }
+
+            // Check Collectibles
+            for (let i = collectibles.length - 1; i >= 0; i--) {
+                const col = collectibles[i];
+                col.rotation.y += 3 * dt;
+                col.position.y = 0.5 + Math.sin(Date.now() * 0.005) * 0.2;
+
+                if (col.position.z > player.position.z + 5) {
+                    scene.remove(col); collectibles.splice(i, 1); continue;
+                }
+
+                objBox.setFromObject(col);
+                if (playerBox.intersectsBox(objBox)) {
+                    state.score += 50;
+                    state.speedMultiplier = Math.min(state.speedMultiplier + 0.05, 2.5);
+                    scene.remove(col); collectibles.splice(i, 1);
+                }
+            }
+
+            // Update HUD
+            document.getElementById('score-val').innerText = state.score;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const dt = Math.min(clock.getDelta(), 0.1); // Cap delta time
+            update(dt);
+            renderer.render(scene, camera);
+        }
+
+        // --- GAME FLOW CONTROL ---
+        function startGame() {
+            // Reset State
+            state.isPlaying = true;
+            state.score = 0;
+            state.speedMultiplier = 1;
+            state.distance = 0;
+            currentLane = 0;
+            player.position.set(0, 0, 0);
+            playerVelY = 0;
+            nextSpawnZ = -20;
+
+            // Clear old objects
+            obstacles.forEach(o => scene.remove(o)); obstacles.length = 0;
+            collectibles.forEach(c => scene.remove(c)); collectibles.length = 0;
+
+            document.getElementById('start-screen').classList.add('hidden');
+            document.getElementById('game-over-screen').classList.add('hidden');
+        }
+
+        function gameOver() {
+            state.isPlaying = false;
+            document.getElementById('final-score').innerText = state.score;
+            document.getElementById('game-over-screen').classList.remove('hidden');
+        }
+
+        // Event Listeners for Buttons
+        document.getElementById('start-btn').addEventListener('click', startGame);
+        document.getElementById('restart-btn').addEventListener('click', startGame);
+
+        // Resize Handler
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Start Loop
+        animate();
+
+    </script>
+</body>
+</html>
